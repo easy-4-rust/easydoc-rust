@@ -127,6 +127,20 @@ impl PrProps {
 type MatrixCell = (String, Option<char>);
 
 impl OmmlConverter {
+    /// Map a run's text to LaTeX: known symbols through `text_symbols`, the rest escaped.
+    fn map_run_text(&self, raw: &str) -> String {
+        let mut mapped = String::with_capacity(raw.len());
+        for c in raw.chars() {
+            let mut char_buf = [0u8; 4];
+            let s = c.encode_utf8(&mut char_buf);
+            match self.text_symbols.get(s) {
+                Some(replacement) => mapped.push_str(replacement),
+                None => mapped.push_str(&escape_char(c)),
+            }
+        }
+        mapped
+    }
+
     fn new() -> Self {
         Self {
             text_symbols: latex_dict::build_text_symbols(),
@@ -197,6 +211,11 @@ impl OmmlConverter {
                 Ok(Event::Text(t)) => {
                     let text = t.as_ref().to_owned();
                     if !text.is_empty() {
+                        parts.push(text);
+                    }
+                }
+                Ok(Event::GeneralRef(r)) => {
+                    if let Some(text) = entity_text(&r) {
                         parts.push(text);
                     }
                 }
@@ -423,18 +442,13 @@ impl OmmlConverter {
                         capture_run_style(&e, &tag, &mut sty_cmd, &mut scr_cmd);
                     }
                 }
-                Ok(Event::Text(t)) if in_text => {
-                    let raw = t.as_ref();
-                    let mut mapped = String::with_capacity(raw.len());
-                    for c in raw.chars() {
-                        let mut char_buf = [0u8; 4];
-                        let s = c.encode_utf8(&mut char_buf);
-                        match self.text_symbols.get(s) {
-                            Some(replacement) => mapped.push_str(replacement),
-                            None => mapped.push_str(&escape_char(c)),
-                        }
+                Ok(Event::GeneralRef(r)) if in_text => {
+                    if let Some(text) = entity_text(&r) {
+                        text_parts.push(self.map_run_text(&text));
                     }
-                    text_parts.push(mapped);
+                }
+                Ok(Event::Text(t)) if in_text => {
+                    text_parts.push(self.map_run_text(t.as_ref()));
                 }
                 Ok(Event::End(_)) => {
                     depth -= 1;
@@ -1483,6 +1497,15 @@ fn capture_run_style(
     }
 }
 
+/// The text of an entity reference: `&amp;` `&lt;` `&gt;` `&quot;` `&apos;` or a
+/// character reference such as `&#8804;`. quick-xml reports these as separate events.
+fn entity_text(r: &quick_xml::events::BytesRef) -> Option<String> {
+    if let Ok(Some(c)) = r.resolve_char_ref() {
+        return Some(c.to_string());
+    }
+    quick_xml::escape::resolve_predefined_entity(r.as_ref()).map(str::to_owned)
+}
+
 /// Escape LaTeX special characters in a text string.
 ///
 /// Characters `{ } _ ^ # & $ % ~` are backslash-escaped unless already preceded
@@ -1537,6 +1560,19 @@ mod tests {
             "<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">\
              {inner}</m:oMath>"
         )
+    }
+
+    #[test]
+    fn entity_references_in_run_text_are_kept() {
+        let cases = [
+            ("<m:r><m:t>x&lt;y</m:t></m:r>", "x<y"),
+            ("<m:r><m:t>a&gt;b&amp;c</m:t></m:r>", "a>b\\&c"),
+            ("<m:r><m:t>x&#8804;y</m:t></m:r>", "x\\leq y"),
+            ("<m:r><m:t>&quot;a&apos;</m:t></m:r>", "\"a'"),
+        ];
+        for (inner, expected) in cases {
+            assert_eq!(convert(&omath(inner)).unwrap(), expected, "{inner}");
+        }
     }
 
     #[test]
